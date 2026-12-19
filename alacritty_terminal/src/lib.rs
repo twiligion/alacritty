@@ -8,6 +8,7 @@ pub mod cwd; // tabbed: working directories reported by shells.
 pub mod event;
 #[cfg(not(target_family = "wasm"))]
 pub mod event_loop;
+pub mod graphics;
 pub mod grid;
 pub mod index;
 pub mod selection;
