@@ -16,6 +16,9 @@ use crate::gl::types::*;
 use crate::renderer::shader::{ShaderError, ShaderProgram, ShaderVersion};
 use crate::{gl, renderer};
 
+// tabbed: rects of panes drawn in a frame.
+mod tabbed;
+
 #[derive(Debug, Copy, Clone)]
 pub struct RenderRect {
     pub x: f32,
@@ -252,6 +255,8 @@ pub struct RectRenderer {
 
     programs: [RectShaderProgram; 4],
     vertices: [Vec<Vertex>; 4],
+    // tabbed: window pixel a framed pane's grid is drawn from, for its line patterns.
+    pub origin: [f32; 2],
 }
 
 impl RectRenderer {
@@ -314,7 +319,7 @@ impl RectRenderer {
         }
 
         let programs = [rect_program, undercurl_program, dotted_program, dashed_program];
-        Ok(Self { vao, vbo, programs, vertices: Default::default() })
+        Ok(Self { vao, vbo, programs, vertices: Default::default(), origin: [0.; 2] })
     }
 
     pub fn draw(&mut self, size_info: &SizeInfo, metrics: &Metrics, rects: Vec<RenderRect>) {
@@ -347,6 +352,8 @@ impl RectRenderer {
                 let program = &self.programs[rect_kind as usize];
                 gl::UseProgram(program.id());
                 program.update_uniforms(size_info, metrics);
+                // tabbed: align line patterns with a framed pane's cells.
+                program.update_origin(size_info, self.origin);
 
                 // Upload accumulated undercurl vertices.
                 gl::BufferData(

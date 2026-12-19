@@ -66,6 +66,8 @@ pub mod window;
 mod bell;
 mod damage;
 mod meter;
+// tabbed: drawing panes and the tab bar.
+mod tabbed;
 
 /// Label for the forward terminal search bar.
 const FORWARD_SEARCH_LABEL: &str = "Search: ";
@@ -385,6 +387,9 @@ pub struct Display {
     /// Font size used by the window.
     pub font_size: FontSize,
 
+    // tabbed: tab bar and background tabs.
+    pub tabs: crate::window_context::tabs::Tabs,
+
     // Mouse point position when highlighting hints.
     hint_mouse_point: Option<Point>,
 
@@ -412,7 +417,7 @@ impl Display {
         let rasterizer = Rasterizer::new()?;
 
         let font_size = config.font.size().scale(scale_factor);
-        debug!("Loading \"{}\" font", &config.font.normal().family);
+        debug!("Loading \"{}\" font", config.font.normal().family);
         let font = config.font.clone().with_size(font_size);
         let mut glyph_cache = GlyphCache::new(rasterizer, &font)?;
 
@@ -539,6 +544,8 @@ impl Display {
             cursor_hidden: Default::default(),
             meter: Default::default(),
             ime: Default::default(),
+            // tabbed: tab bar and background tabs.
+            tabs: Default::default(),
         })
     }
 
@@ -610,9 +617,13 @@ impl Display {
             #[cfg(not(any(target_os = "macos", windows)))]
             (Surface::Egl(surface), PossiblyCurrentContext::Egl(context))
                 if matches!(self.raw_window_handle, RawWindowHandle::Wayland(_))
-                    && !self.damage_tracker.debug =>
+                    && !self.damage_tracker.debug
+                    // tabbed: frames drawn into damage the whole window.
+                    && !self.tabs.full_damage =>
             {
                 let damage = self.damage_tracker.shape_frame_damage(self.size_info.into());
+                // tabbed: add the tab bar's damage.
+                let damage = self.tabs.damage(damage, &self.size_info);
                 surface.swap_buffers_with_damage(context, &damage)
             },
             (surface, context) => surface.swap_buffers(context),
@@ -625,6 +636,8 @@ impl Display {
     /// Update font size and cell dimensions.
     ///
     /// This will return a tuple of the cell width and height.
+    // tabbed: superseded by `update_font`, kept to ease upstream merges.
+    #[allow(dead_code)]
     fn update_font_size(
         glyph_cache: &mut GlyphCache,
         config: &UiConfig,
@@ -642,6 +655,8 @@ impl Display {
         self.renderer.with_loader(|mut api| {
             cache.reset_glyph_cache(&mut api);
         });
+        // tabbed: the tab bar's glyphs went with the cache.
+        self.reset_tab_glyphs();
     }
 
     // XXX: this function must not call to any `OpenGL` related tasks. Renderer updates are
@@ -663,14 +678,16 @@ impl Display {
         let (mut cell_width, mut cell_height) =
             (self.size_info.cell_width(), self.size_info.cell_height());
 
-        if pending_update.font().is_some() || pending_update.cursor_dirty() {
+        // tabbed: a new font size keeps the glyphs, which `update_font` clears when needed.
+        if pending_update.cursor_dirty() {
             let renderer_update = self.pending_renderer_update.get_or_insert(Default::default());
             renderer_update.clear_font_cache = true
         }
 
         // Update font size and cell dimensions.
         if let Some(font) = pending_update.font() {
-            let cell_dimensions = Self::update_font_size(&mut self.glyph_cache, config, font);
+            // tabbed: keep the glyphs of other sizes.
+            let cell_dimensions = self.update_font(config, font);
             cell_width = cell_dimensions.0;
             cell_height = cell_dimensions.1;
 
@@ -685,6 +702,8 @@ impl Display {
         if let Some(dimensions) = pending_update.dimensions() {
             width = dimensions.width as f32;
             height = dimensions.height as f32;
+            // tabbed: resize the surface with the window, even when the terminal keeps its size.
+            self.pending_renderer_update.get_or_insert(Default::default()).resize = true;
         }
 
         let padding = config.window.padding(self.window.scale_factor as f32);
@@ -749,8 +768,8 @@ impl Display {
 
         // Resize renderer.
         if renderer_update.resize {
-            let width = NonZeroU32::new(self.size_info.width() as u32).unwrap();
-            let height = NonZeroU32::new(self.size_info.height() as u32).unwrap();
+            // tabbed: the surface is the whole window, holding the tab bar and every pane.
+            let (width, height) = self.surface_size();
             self.surface.resize(&self.context, width, height);
         }
 
@@ -772,13 +791,14 @@ impl Display {
     /// A reference to Term whose state is being drawn must be provided.
     ///
     /// This call may block if vsync is enabled.
-    pub fn draw<T: EventListener>(
+    // tabbed: the terminal alone, into a pane's frame; `draw` presents it with the tab bar.
+    pub fn draw_terminal<T: EventListener>(
         &mut self,
         mut terminal: MutexGuard<'_, Term<T>>,
-        scheduler: &mut Scheduler,
         message_buffer: &MessageBuffer,
         config: &UiConfig,
         search_state: &mut SearchState,
+        frame: Option<renderer::Frame>,
     ) {
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
@@ -835,7 +855,8 @@ impl Display {
         // Make sure this window's OpenGL context is active.
         self.make_current();
 
-        self.renderer.clear(background_color, config.window_opacity());
+        // tabbed: clear only the terminal's frame.
+        self.clear_frame(frame, background_color, config);
         let mut lines = RenderLines::new();
 
         // Optimize loop hint comparator.
@@ -1015,6 +1036,11 @@ impl Display {
             let cursor_point = vi_cursor_point.or(Some(cursor_point));
             self.draw_hyperlink_preview(config, cursor_point, display_offset);
         }
+    }
+
+    // tabbed: present apart from `draw_terminal`, after the panes and the tab bar are drawn.
+    pub fn present(&mut self, scheduler: &mut Scheduler, config: &UiConfig) {
+        let metrics = self.draw_tabs(config);
 
         // Notify winit that we're about to present.
         self.window.pre_present_notify();
@@ -1043,6 +1069,8 @@ impl Display {
             self.request_frame(scheduler);
         }
 
+        // tabbed: the next frame must replace what was drawn into frames.
+        self.damage_frames();
         self.damage_tracker.swap_damage();
     }
 
@@ -1138,7 +1166,8 @@ impl Display {
             Some(preedit) => preedit,
             None => {
                 // In case we don't have preedit, just set the popup point.
-                self.window.update_ime_position(point, &self.size_info);
+                // tabbed: the popup's position is below the tab bar.
+                self.window.update_ime_position(point, &self.tabs.ime(&self.size_info));
                 return;
             },
         };
@@ -1212,7 +1241,8 @@ impl Display {
             _ => end,
         };
 
-        self.window.update_ime_position(ime_popup_point, &self.size_info);
+        // tabbed: the popup's position is below the tab bar.
+        self.window.update_ime_position(ime_popup_point, &self.tabs.ime(&self.size_info));
     }
 
     /// Format search regex to account for the cursor and fullwidth characters.

@@ -6,6 +6,9 @@ use crossfont::{BitmapBuffer, Metrics, RasterizedGlyph};
 
 use crate::config::ui_config::Delta;
 
+// tabbed: rounded powerline caps.
+mod tabbed;
+
 // Colors which are used for filling shade variants.
 const COLOR_FILL_ALPHA_STEP_1: Pixel = Pixel { _r: 192, _g: 192, _b: 192 };
 const COLOR_FILL_ALPHA_STEP_2: Pixel = Pixel { _r: 128, _g: 128, _b: 128 };
@@ -35,6 +38,8 @@ pub fn builtin_glyph(
         POWERLINE_TRIANGLE_LTR..=POWERLINE_ARROW_RTL => {
             powerline_drawing(character, metrics, offset)?
         },
+        // tabbed: rounded powerline caps, drawn to fit the cell.
+        '\u{e0b4}'..='\u{e0b7}' => tabbed::powerline_half_circle(character, metrics, offset),
         _ => return None,
     };
 
@@ -1025,7 +1030,8 @@ mod tests {
             assert!(builtin_glyph(character, &METRICS, &offset, &glyph_offset).is_some());
         }
 
-        for character in ('\u{e0a0}'..'\u{e0b0}').chain('\u{e0b4}'..'\u{e0c0}') {
+        // tabbed: the rounded caps are built in too, see `tabbed::tests`.
+        for character in ('\u{e0a0}'..'\u{e0b0}').chain('\u{e0b8}'..'\u{e0c0}') {
             assert!(builtin_glyph(character, &METRICS, &offset, &glyph_offset).is_none());
         }
     }

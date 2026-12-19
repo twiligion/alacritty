@@ -48,7 +48,8 @@ use crate::display::SizeInfo;
 
 /// Window icon for `_NET_WM_ICON` property.
 #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
-const WINDOW_ICON: &[u8] = include_bytes!("../../extra/logo/compat/alacritty-term.png");
+// tabbed: the fork's logo
+const WINDOW_ICON: &[u8] = include_bytes!("../../extra/logo/tabbed/alacritty-tabbed-64.png");
 
 /// This should match the definition of IDI_ICON from `alacritty.rc`.
 #[cfg(windows)]
@@ -122,6 +123,8 @@ pub struct Window {
     current_mouse_cursor: CursorIcon,
     mouse_visible: bool,
     ime_inhibitor: ImeInhibitor,
+    // tabbed: what the window was before fullscreen, to switch in one step on Windows.
+    pub fullscreen: crate::window_context::tabs::FullscreenState,
 }
 
 impl Window {
@@ -146,6 +149,7 @@ impl Window {
             #[cfg(target_os = "macos")]
             &options.window_tabbing_id.take(),
         );
+        window_attributes = crate::window_context::tabs::attributes(window_attributes, config);
 
         if let Some(position) = config.window.position {
             window_attributes = window_attributes
@@ -214,7 +218,13 @@ impl Window {
             window,
             is_x11,
             ime_inhibitor: Default::default(),
+            fullscreen: Default::default(),
         })
+    }
+
+    /// The underlying window, for the tabs' caption.
+    pub fn winit(&self) -> &WinitWindow {
+        &self.window
     }
 
     #[inline]
@@ -377,7 +387,16 @@ impl Window {
     }
 
     pub fn set_maximized(&self, maximized: bool) {
+        // tabbed: a fullscreen window on Windows keeps this for when it leaves fullscreen.
+        if self.fullscreen.set_maximized(&self.window, maximized) {
+            return;
+        }
         self.window.set_maximized(maximized);
+    }
+
+    // tabbed: whether maximized, or to be when leaving fullscreen.
+    pub fn is_maximized(&self) -> bool {
+        self.fullscreen.is_maximized(&self.window)
     }
 
     pub fn set_minimized(&self, minimized: bool) {
@@ -395,7 +414,7 @@ impl Window {
 
     /// Toggle the window's maximized state.
     pub fn toggle_maximized(&self) {
-        self.set_maximized(!self.window.is_maximized());
+        self.set_maximized(!self.is_maximized()); // tabbed: maximized when leaving fullscreen.
     }
 
     /// Inform windowing system about presenting to the window.
@@ -420,6 +439,10 @@ impl Window {
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
+        // tabbed: on Windows, maximized windows switch in one step, without animations.
+        if self.fullscreen.set(&self.window, fullscreen) {
+            return;
+        }
         if fullscreen {
             self.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         } else {

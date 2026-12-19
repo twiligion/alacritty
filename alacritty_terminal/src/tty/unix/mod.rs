@@ -131,6 +131,7 @@ struct ShellUser {
 impl ShellUser {
     /// look for shell, username, longname, and home dir in the respective environment variables
     /// before falling back on looking into `passwd`.
+    #[allow(clippy::question_mark)] // tabbed: newer clippy flags upstream's fallbacks.
     fn from_env() -> Result<Self, IoError> {
         let mut buf = [0; 1024];
         let pw = get_pw_entry(&mut buf);

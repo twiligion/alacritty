@@ -67,6 +67,9 @@ use crate::window_context::WindowContext;
 #[cfg(not(windows))]
 use alacritty_terminal::tty::foreground_process_path;
 
+// tabbed: tabs and sessions, hooked in below.
+mod tabbed;
+
 /// Duration after the last user input until an unlimited search is performed.
 pub const TYPING_SEARCH_DELAY: Duration = Duration::from_millis(500);
 
@@ -100,6 +103,8 @@ pub struct Processor {
     global_ipc_options: ParsedOptions,
     cli_options: CliOptions,
     config: Rc<UiConfig>,
+    // tabbed: the session to restore and to save.
+    tabbed: tabbed::State,
 }
 
 impl Processor {
@@ -131,6 +136,8 @@ impl Processor {
         }
 
         Processor {
+            // tabbed: the session to restore and to save.
+            tabbed: tabbed::State::new(&cli_options),
             initial_window_options,
             initial_window_error: None,
             cli_options,
@@ -160,6 +167,8 @@ impl Processor {
             self.proxy.clone(),
             self.config.clone(),
             window_options,
+            // tabbed: the window to restore from the last session.
+            self.tabbed.saved.take(),
         )?;
 
         self.gl_config = Some(window_context.display.gl_context().config());
@@ -190,6 +199,8 @@ impl Processor {
             config,
             options,
             config_overrides,
+            // tabbed: the window to restore from the last session.
+            crate::window_context::tabs::hooks::Origin::Saved(self.tabbed.saved.take()),
         )?;
 
         self.windows.insert(window_context.id(), window_context);
@@ -224,7 +235,6 @@ impl Processor {
                 | WindowEvent::Destroyed
                 | WindowEvent::ThemeChanged(_)
                 | WindowEvent::HoveredFile(_)
-                | WindowEvent::Moved(_)
         )
     }
 }
@@ -245,7 +255,8 @@ impl ApplicationHandler<Event> for Processor {
         }
 
         if let Some(window_options) = self.initial_window_options.take() {
-            if let Err(err) = self.create_initial_window(event_loop, window_options) {
+            // tabbed: open the windows of the last session too.
+            if let Err(err) = self.create_initial_windows(event_loop, window_options) {
                 self.initial_window_error = Some(err);
                 event_loop.exit();
                 return;
@@ -270,6 +281,9 @@ impl ApplicationHandler<Event> for Processor {
             return;
         }
 
+        // tabbed: the tabs take the events meant for them.
+        let Some(event) = self.tab_window_event(_event_loop, window_id, event) else { return };
+
         let window_context = match self.windows.get_mut(&window_id) {
             Some(window_context) => window_context,
             None => return,
@@ -289,12 +303,18 @@ impl ApplicationHandler<Event> for Processor {
         if is_redraw {
             window_context.draw(&mut self.scheduler);
         }
+
+        // tabbed: a tab torn off the window gets a window of its own.
+        self.tear_off(_event_loop, window_id);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         if self.config.debug.print_events {
             info!(target: LOG_TARGET_WINIT, "{event:?}");
         }
+
+        // tabbed: the events of terminals in other panes go to their panes.
+        let Some(event) = self.route(event_loop, event) else { return };
 
         // Handle events which don't mandate the WindowId.
         match (event.payload, event.window_id.as_ref()) {
@@ -315,6 +335,8 @@ impl ApplicationHandler<Event> for Processor {
                     } else {
                         window_context.add_window_config(self.config.clone(), &options);
                     }
+                    // tabbed: pad the tabs' terminals for the new config.
+                    tabbed::reconfigure(window_context, &self.config);
                 }
 
                 // Persist global options for future windows.
@@ -361,6 +383,8 @@ impl ApplicationHandler<Event> for Processor {
                 // Load config and update each terminal.
                 if let Ok(config) = config::reload(&path, &mut self.cli_options) {
                     self.config = Rc::new(config);
+                    // tabbed: turning restoring off forgets the saved session at once.
+                    self.forget_session();
 
                     // Restart config monitor if imports changed.
                     if let Some(monitor) = self.config_monitor.take() {
@@ -375,6 +399,8 @@ impl ApplicationHandler<Event> for Processor {
 
                     for window_context in self.windows.values_mut() {
                         window_context.update_config(self.config.clone());
+                        // tabbed: pad the tabs' terminals for the new config.
+                        tabbed::reconfigure(window_context, &self.config);
                     }
                 }
             },
@@ -437,6 +463,8 @@ impl ApplicationHandler<Event> for Processor {
 
                 // Unschedule pending events.
                 self.scheduler.unschedule_window(window_context.id());
+                // tabbed: keep the window for the session saved with the last one.
+                self.remember(&window_context);
 
                 // Shutdown if no more terminals are open.
                 if self.windows.is_empty() && !self.cli_options.daemon {
@@ -502,6 +530,9 @@ impl ApplicationHandler<Event> for Processor {
         if self.config.debug.print_events {
             info!("Exiting the event loop");
         }
+
+        // tabbed: quitting with windows open saves them all.
+        self.save_session();
 
         match self.gl_config.take().map(|config| config.display()) {
             #[cfg(not(target_os = "macos"))]

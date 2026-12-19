@@ -29,6 +29,7 @@ use crate::vte::ansi::{
 pub mod cell;
 pub mod color;
 pub mod search;
+pub mod tabbed; // tabbed: the fork's own terminal state.
 
 /// Minimum number of columns.
 ///
@@ -274,6 +275,8 @@ pub struct Term<T> {
 
     pub selection: Option<Selection>,
 
+    pub tabbed: tabbed::Tabbed, // tabbed: the fork's own terminal state.
+
     /// Currently active grid.
     ///
     /// Tracks the screen buffer currently in use. While the alternate screen buffer is active,
@@ -439,6 +442,7 @@ impl<T> Term<T> {
             title_stack: Default::default(),
             is_focused: Default::default(),
             selection: Default::default(),
+            tabbed: Default::default(),
             title: Default::default(),
             mode: Default::default(),
         }

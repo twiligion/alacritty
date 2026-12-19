@@ -152,6 +152,7 @@ where
 
             // Parse the incoming bytes.
             state.parser.advance(&mut **terminal, &buf[..unprocessed]);
+            terminal.tabbed.scan(&buf[..unprocessed]); // tabbed: find working directory reports.
 
             processed += unprocessed;
             unprocessed = 0;

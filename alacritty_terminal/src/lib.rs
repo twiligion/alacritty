@@ -4,6 +4,7 @@
 #![deny(clippy::all, clippy::if_not_else, clippy::enum_glob_use)]
 #![cfg_attr(clippy, deny(warnings))]
 
+pub mod cwd; // tabbed: working directories reported by shells.
 pub mod event;
 #[cfg(not(target_family = "wasm"))]
 pub mod event_loop;

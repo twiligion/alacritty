@@ -14,6 +14,9 @@ use crate::gl::types::*;
 
 use super::builtin_font;
 
+// tabbed: several fonts in one cache.
+mod tabbed;
+
 /// `LoadGlyph` allows for copying a rasterized glyph into graphics memory.
 pub trait LoadGlyph {
     /// Load the rasterized glyph into GPU memory.
@@ -76,6 +79,9 @@ pub struct GlyphCache {
 
     /// Whether to use the built-in font for box drawing characters.
     builtin_box_drawing: bool,
+
+    // tabbed: several fonts sharing the cache, one per pane text size.
+    tabbed: tabbed::Fonts,
 }
 
 impl GlyphCache {
@@ -95,6 +101,8 @@ impl GlyphCache {
             glyph_offset: font.glyph_offset,
             metrics,
             builtin_box_drawing: font.builtin_box_drawing,
+            // tabbed: start with the window's font loaded.
+            tabbed: tabbed::Fonts::new(font, [regular, bold, italic, bold_italic], metrics),
         })
     }
 
@@ -272,6 +280,8 @@ impl GlyphCache {
     pub fn reset_glyph_cache<L: LoadGlyph>(&mut self, loader: &mut L) {
         loader.clear();
         self.cache = Default::default();
+        // tabbed: forget the other fonts along with their glyphs.
+        self.tabbed.reset();
 
         self.load_common_glyphs(loader);
     }

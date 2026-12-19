@@ -29,6 +29,9 @@ mod shader;
 mod text;
 
 pub use text::{GlyphCache, LoaderApi};
+// tabbed: panes drawn in frames, and glyphs drawn from the atlas directly.
+mod tabbed;
+pub use tabbed::{Frame, Glyph, LoadGlyph};
 
 use shader::ShaderVersion;
 use text::{Gles2Renderer, Glsl3Renderer, TextRenderer};
@@ -90,6 +93,8 @@ pub struct Renderer {
     text_renderer: TextRendererProvider,
     rect_renderer: RectRenderer,
     robustness: bool,
+    // tabbed: the frame terminals are drawn in, and how rects are blended.
+    tabbed: tabbed::State,
 }
 
 /// Wrapper around gl::GetString with error checking and reporting.
@@ -171,7 +176,7 @@ impl Renderer {
             }
         }
 
-        Ok(Self { text_renderer, rect_renderer, robustness })
+        Ok(Self { text_renderer, rect_renderer, robustness, tabbed: Default::default() })
     }
 
     pub fn draw_cells<I: Iterator<Item = RenderableCell>>(
@@ -251,6 +256,8 @@ impl Renderer {
             gl::Viewport(0, 0, size_info.width() as i32, size_info.height() as i32);
             gl::BlendFuncSeparate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::SRC_ALPHA, gl::ONE);
         }
+        // tabbed: draw into the frame, blended as requested.
+        self.tabbed.prepare_rects(size_info, &mut self.rect_renderer);
 
         self.rect_renderer.draw(size_info, metrics, rects);
 
@@ -337,6 +344,8 @@ impl Renderer {
                 size.height() as i32 - 2 * size.padding_y() as i32,
             );
         }
+        // tabbed: move the viewport into the frame.
+        self.tabbed.set_viewport(size);
     }
 
     /// Resize the renderer.

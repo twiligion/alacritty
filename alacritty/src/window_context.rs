@@ -44,12 +44,17 @@ use crate::message_bar::MessageBuffer;
 use crate::scheduler::Scheduler;
 use crate::{input, renderer};
 
+// tabbed: tabs, panes and sessions, hooked in below.
+pub mod tabs;
+
 /// Event context for one individual Alacritty window.
 pub struct WindowContext {
     pub message_buffer: MessageBuffer,
     pub display: Display,
     pub dirty: bool,
     event_queue: Vec<WinitEvent<Event>>,
+    // tabbed: id the window's first terminal reports its events with, never the window's own.
+    first: WindowId,
     terminal: Arc<FairMutex<Term<EventProxy>>>,
     cursor_blink_timed_out: bool,
     prev_bell_cmd: Option<Instant>,
@@ -63,7 +68,7 @@ pub struct WindowContext {
     preserve_title: bool,
     #[cfg(not(windows))]
     master_fd: RawFd,
-    #[cfg(not(windows))]
+    // tabbed: Windows too keeps the shell's process, to find its directory.
     shell_pid: u32,
     window_config: ParsedOptions,
     config: Rc<UiConfig>,
@@ -76,6 +81,8 @@ impl WindowContext {
         proxy: EventLoopProxy<Event>,
         config: Rc<UiConfig>,
         mut options: WindowOptions,
+        // tabbed: the window to restore from the last session.
+        saved: Option<tabs::restore::Window>,
     ) -> Result<Self, Box<dyn Error>> {
         let raw_display_handle = event_loop.display_handle().unwrap().as_raw();
 
@@ -115,7 +122,7 @@ impl WindowContext {
 
         let display = Display::new(window, gl_context, &config, false)?;
 
-        Self::new(display, config, options, proxy)
+        Self::new(display, config, options, proxy, saved)
     }
 
     /// Create additional context with the graphics platform other windows are using.
@@ -126,6 +133,8 @@ impl WindowContext {
         config: Rc<UiConfig>,
         mut options: WindowOptions,
         config_overrides: ParsedOptions,
+        // tabbed: the window to restore from the last session, or the tab torn off another.
+        origin: tabs::hooks::Origin<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         let gl_display = gl_config.display();
 
@@ -147,6 +156,8 @@ impl WindowContext {
             #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
             gl_config.x11_visual(),
         )?;
+        // tabbed: a torn-off tab's window opens where it was dropped.
+        tabs::hooks::prepare_window(&window, &origin);
 
         // Create context.
         let raw_window_handle = window.raw_window_handle();
@@ -155,12 +166,14 @@ impl WindowContext {
 
         let display = Display::new(window, gl_context, &config, tabbed)?;
 
-        let mut window_context = Self::new(display, config, options, proxy)?;
+        // tabbed: a torn-off tab's window adopts its terminal rather than starting a shell.
+        let mut window_context = tabs::hooks::context(display, config, options, proxy, origin)?;
 
         // Set the config overrides at startup.
         //
         // These are already applied to `config`, so no update is necessary.
-        window_context.window_config = config_overrides;
+        // tabbed: keep those of a restored pane's profile after them.
+        tabs::hooks::config_overrides(&mut window_context, config_overrides);
 
         Ok(window_context)
     }
@@ -171,9 +184,13 @@ impl WindowContext {
         config: Rc<UiConfig>,
         options: WindowOptions,
         proxy: EventLoopProxy<Event>,
+        // tabbed: the window to restore from the last session.
+        saved: Option<tabs::restore::Window>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut pty_config = config.pty_config();
         options.terminal_options.override_pty_config(&mut pty_config);
+        // tabbed: start the shell of the restored pane, or of the default profile.
+        tabs::hooks::pty_config(&display, &config, &options, saved.as_ref(), &mut pty_config);
 
         let preserve_title = options.window_identity.title.is_some();
 
@@ -183,7 +200,9 @@ impl WindowContext {
             display.size_info.columns()
         );
 
-        let event_proxy = EventProxy::new(proxy, display.window.id());
+        // tabbed: the terminal has an id of its own, since it can move to another window.
+        let first = tabs::next_id();
+        let event_proxy = EventProxy::new(proxy.clone(), first);
 
         // Create the terminal.
         //
@@ -191,6 +210,8 @@ impl WindowContext {
         // wrapped in a clonable mutex since both the I/O loop and display need to
         // access it.
         let terminal = Term::new(config.term_options(), &display.size_info, event_proxy.clone());
+        // tabbed: write the restored pane's text before its shell starts.
+        let terminal = tabs::hooks::replay(terminal, saved.as_ref());
         let terminal = Arc::new(FairMutex::new(terminal));
 
         // Create the PTY.
@@ -204,6 +225,9 @@ impl WindowContext {
         let master_fd = pty.file().as_raw_fd();
         #[cfg(not(windows))]
         let shell_pid = pty.child().id();
+        // tabbed: Windows too keeps the shell's process, to find its directory.
+        #[cfg(windows)]
+        let shell_pid = tabs::hooks::shell_pid(&pty, &pty_config);
 
         // Create the pseudoterminal I/O loop.
         //
@@ -232,13 +256,14 @@ impl WindowContext {
         }
 
         // Create context for the Alacritty window.
-        Ok(WindowContext {
+        let window_context = WindowContext {
+            // tabbed: id the window's first terminal reports its events with.
+            first,
             preserve_title,
             terminal,
             display,
             #[cfg(not(windows))]
             master_fd,
-            #[cfg(not(windows))]
             shell_pid,
             config,
             notifier: Notifier(loop_tx),
@@ -254,7 +279,10 @@ impl WindowContext {
             mouse: Default::default(),
             touch: Default::default(),
             dirty: Default::default(),
-        })
+        };
+
+        // tabbed: give a restored window its tabs and panes.
+        Ok(tabs::hooks::restore_window(window_context, saved, &proxy))
     }
 
     /// Update the terminal window to the latest config.
@@ -319,7 +347,8 @@ impl WindowContext {
         self.display.window.set_option_as_alt(self.config.window.option_as_alt());
 
         // Change opacity and blur state.
-        self.display.window.set_transparent(!opaque);
+        // tabbed: transparent window corners need a transparent window.
+        self.display.window.set_transparent(!opaque || self.display.tabs.transparent());
         self.display.window.set_blur(self.config.window.blur);
 
         // Update hint keys.
@@ -386,6 +415,9 @@ impl WindowContext {
             }
         }
 
+        // tabbed: draw the panes of the active tab, unless the terminal fills the window alone.
+        let Some(now) = tabs::hooks::draw(self, scheduler) else { return };
+
         // Redraw the window.
         let terminal = self.terminal.lock();
         self.display.draw(
@@ -395,6 +427,9 @@ impl WindowContext {
             &self.config,
             &mut self.search_state,
         );
+
+        // tabbed: keep drawing while the tabs move.
+        tabs::hooks::animate(self, now);
     }
 
     /// Process events for this terminal window.
