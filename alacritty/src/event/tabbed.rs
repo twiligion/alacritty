@@ -154,11 +154,11 @@ impl Processor {
             (EventType::Terminal(_), Some(id)) => {
                 let timer = TimerId::new(Topic::Frame, id);
                 if !self.scheduler.scheduled(timer) {
-                    let check = Event::new(EventType::Frame, id);
+                    let check = Event::new(EventType::Frame { force: false }, id);
                     self.scheduler.schedule(check, Duration::from_secs(1), false, timer);
                 }
             },
-            (EventType::Frame, Some(id)) if tabs::follow_job(&mut self.windows, id) => return None,
+            (EventType::Frame { .. }, Some(id)) if tabs::follow_job(&mut self.windows, id) => return None,
             _ => (),
         }
         tabs::route(&mut self.windows, &self.config, event.payload, event.window_id)

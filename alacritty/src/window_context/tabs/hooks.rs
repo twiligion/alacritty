@@ -119,6 +119,7 @@ pub fn draw(ctx: &mut WindowContext, scheduler: &mut Scheduler) -> Option<Instan
     let frame = framed(&size, rect, ctx.display.tabs.focused_clip(now));
     ctx.display.draw_terminal(
         ctx.terminal.lock(),
+        scheduler,
         &ctx.message_buffer,
         &ctx.config,
         &mut ctx.search_state,

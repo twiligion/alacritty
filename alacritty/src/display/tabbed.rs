@@ -42,7 +42,7 @@ impl Display {
         config: &UiConfig,
         search_state: &mut SearchState,
     ) {
-        self.draw_terminal(terminal, message_buffer, config, search_state, None);
+        self.draw_terminal(terminal, scheduler, message_buffer, config, search_state, None);
         self.present(scheduler, config);
     }
 
